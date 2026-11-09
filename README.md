@@ -38,4 +38,4 @@ Configure your browser, phone, or app to use mitmproxy as its HTTP proxy. For HT
 - This creates a separate DevTools target for mitmproxy traffic. It does not inject requests into an existing page's Network panel.
 - Response bodies are cached up to 5 MB and returned through `Network.getResponseBody`.
 - mitmproxy usually exposes decoded response content through `flow.response.content`, so compressed HTML should display correctly in DevTools.
-- DevTools Network controls for disabling cache and applying network presets are mapped onto proxied flows. Throttling is a simple per-flow approximation, not shared aggregate bandwidth.
+- DevTools Network controls for disabling cache and applying network presets are mapped onto proxied flows. Throttling uses shared token buckets, so concurrent flows share the configured aggregate bandwidth, and latency is applied once per request (aligned with Chrome DevTools behavior). Rules set through `Network.emulateNetworkConditionsByRule` honor their `urlPattern`.

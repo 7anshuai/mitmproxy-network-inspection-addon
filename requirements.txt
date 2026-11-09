@@ -1,2 +1,3 @@
 mitmproxy>=9.0
 aiohttp>=3.9
+urlpattern>=0.3

@@ -17,6 +17,7 @@ from typing import Any
 
 from aiohttp import web, WSMsgType
 from mitmproxy import ctx, http
+from urlpattern import URLPattern
 
 
 CDP_HOST = "127.0.0.1"
@@ -32,16 +33,42 @@ CACHE_BYPASS_HEADERS = (
 OFFLINE_ERROR_TEXT = "net::ERR_INTERNET_DISCONNECTED"
 
 
+class TokenBucket:
+    """Aggregate bandwidth limiter shared by every flow using the same conditions.
+
+    Tokens refill continuously at ``rate`` bytes per second from bucket creation,
+    mirroring Chromium's tick-based interceptor (accumulated grants are not reset
+    by idle time). A rate of zero or less disables throttling.
+    """
+
+    def __init__(self, rate: float) -> None:
+        self.rate = rate
+        self.tokens = 0.0
+        self.last_refill = time.monotonic()
+
+    async def acquire(self, amount: int) -> None:
+        if self.rate <= 0 or amount <= 0:
+            return
+        while True:
+            now = time.monotonic()
+            self.tokens += (now - self.last_refill) * self.rate
+            self.last_refill = now
+            if self.tokens >= amount:
+                self.tokens -= amount
+                return
+            await asyncio.sleep((amount - self.tokens) / self.rate)
+
+
 class NetworkConditions:
+    """Parsed CDP network conditions (latency plus per-direction throughput)."""
+
     def __init__(
         self,
-        offline: bool = False,
         latency: float = 0.0,
         download_throughput: float = 0.0,
         upload_throughput: float = 0.0,
         connection_type: str = "none",
     ) -> None:
-        self.offline = offline
         self.latency = latency
         self.download_throughput = download_throughput
         self.upload_throughput = upload_throughput
@@ -50,26 +77,35 @@ class NetworkConditions:
     @classmethod
     def from_cdp_params(cls, params: dict[str, Any]) -> "NetworkConditions":
         return cls(
-            offline=bool(params.get("offline", False)),
             latency=max(float(params.get("latency") or 0), 0.0),
             download_throughput=float(params.get("downloadThroughput") or 0),
             upload_throughput=float(params.get("uploadThroughput") or 0),
             connection_type=str(params.get("connectionType") or "none"),
         )
 
-    def delay_for_request(self, byte_count: int) -> float:
-        return self.latency / 1000 + self.delay_for_body(
-            byte_count,
-            self.upload_throughput,
+    def is_active(self) -> bool:
+        return (
+            self.latency > 0
+            or self.download_throughput > 0
+            or self.upload_throughput > 0
         )
 
-    def delay_for_download(self, byte_count: int) -> float:
-        return self.delay_for_body(byte_count, self.download_throughput)
 
-    def delay_for_body(self, byte_count: int, throughput: float) -> float:
-        if throughput > 0 and byte_count > 0:
-            return byte_count / throughput
-        return 0.0
+class ThrottlePolicy:
+    """Shared upload/download token buckets plus latency for one conditions set."""
+
+    def __init__(self, conditions: NetworkConditions) -> None:
+        self.latency_ms = conditions.latency
+        self.upload = TokenBucket(conditions.upload_throughput)
+        self.download = TokenBucket(conditions.download_throughput)
+
+    async def wait_for_request(self, byte_count: int) -> None:
+        if self.latency_ms > 0:
+            await asyncio.sleep(self.latency_ms / 1000)
+        await self.upload.acquire(byte_count)
+
+    async def wait_for_download(self, byte_count: int) -> None:
+        await self.download.acquire(byte_count)
 
 
 class CDPBridge:
@@ -80,8 +116,10 @@ class CDPBridge:
         self.request_seq = 0
         self.runner: web.AppRunner | None = None
         self.cache_disabled = False
-        self.network_conditions = NetworkConditions()
-        self.network_state = NetworkConditions()
+        self.offline = False
+        self.default_conditions: NetworkConditions | None = None
+        self.url_rules: list[tuple[URLPattern | None, NetworkConditions]] = []
+        self._policies: dict[tuple[float, float, float], ThrottlePolicy] = {}
         self.network_rule_seq = 0
 
         self.app = web.Application()
@@ -152,18 +190,13 @@ class CDPBridge:
             return
 
         if method == "Network.emulateNetworkConditions":
-            self.network_conditions = NetworkConditions.from_cdp_params(params)
+            self.set_global_conditions(params)
             await self.send_result(ws, msg_id)
             return
 
         if method == "Network.emulateNetworkConditionsByRule":
             rule_ids = self.handle_network_conditions_by_rule(params)
             await self.send_result(ws, msg_id, {"ruleIds": rule_ids})
-            return
-
-        if method == "Network.overrideNetworkState":
-            self.network_state = NetworkConditions.from_cdp_params(params)
-            await self.send_result(ws, msg_id)
             return
 
         if method == "Network.getResponseBody":
@@ -208,28 +241,54 @@ class CDPBridge:
         if msg_id is not None:
             await ws.send_json({"id": msg_id, "result": result or {}})
 
+    def set_global_conditions(self, params: dict[str, Any]) -> None:
+        conditions = NetworkConditions.from_cdp_params(params)
+        self.default_conditions = conditions if conditions.is_active() else None
+        self.offline = bool(params.get("offline", False))
+        self._policies.clear()
+
     def handle_network_conditions_by_rule(self, params: dict[str, Any]) -> list[str]:
-        conditions = params.get("matchedNetworkConditions") or []
+        rules = []
         rule_ids = []
 
-        for condition in conditions:
+        for condition in params.get("matchedNetworkConditions") or []:
             self.network_rule_seq += 1
-            rule_id = f"network-rule-{self.network_rule_seq}"
-            rule_ids.append(rule_id)
+            rule_ids.append(f"network-rule-{self.network_rule_seq}")
+            pattern = self.compile_url_pattern(condition.get("urlPattern"))
+            condition_params = condition.get("networkCondition") or condition
+            rules.append((pattern, NetworkConditions.from_cdp_params(condition_params)))
 
-            if self.condition_matches_all_urls(condition):
-                self.network_conditions = NetworkConditions.from_cdp_params(condition)
-                self.network_conditions.offline = bool(params.get("offline", False))
-
-        if not conditions:
-            self.network_conditions = NetworkConditions(offline=bool(params.get("offline", False)))
-
+        self.url_rules = rules
+        self.offline = bool(params.get("offline", False))
+        self._policies.clear()
         return rule_ids
 
     @staticmethod
-    def condition_matches_all_urls(condition: dict[str, Any]) -> bool:
-        url_pattern = condition.get("urlPattern")
-        return url_pattern in (None, "", "*")
+    def compile_url_pattern(url_pattern: Any) -> URLPattern | None:
+        if url_pattern in (None, "", "*"):
+            return None
+        return URLPattern(str(url_pattern))
+
+    def resolve_policy(self, url: str) -> ThrottlePolicy | None:
+        conditions = self.conditions_for_url(url)
+        if conditions is None or not conditions.is_active():
+            return None
+        key = (
+            conditions.latency,
+            conditions.download_throughput,
+            conditions.upload_throughput,
+        )
+        policy = self._policies.get(key)
+        if policy is None:
+            policy = ThrottlePolicy(conditions)
+            self._policies[key] = policy
+        return policy
+
+    def conditions_for_url(self, url: str) -> NetworkConditions | None:
+        for pattern, conditions in self.url_rules:
+            if pattern is None or pattern.test(url):
+                return conditions
+        return self.default_conditions
 
     def emit(self, method: str, params: dict[str, Any]) -> None:
         if not self.clients:
@@ -276,7 +335,7 @@ class CDPBridge:
             },
         })
 
-        if self.network_conditions.offline:
+        if self.offline:
             flow.metadata["cdp_offline_failed"] = True
             flow.response = http.Response.make(
                 503,
@@ -289,7 +348,9 @@ class CDPBridge:
             self.emit_loading_failed(flow, OFFLINE_ERROR_TEXT)
             return
 
-        await self.sleep_for(self.network_conditions.delay_for_request(len(body)))
+        policy = self.resolve_policy(flow.request.pretty_url)
+        if policy is not None:
+            await policy.wait_for_request(len(body))
 
     async def response(self, flow: http.HTTPFlow) -> None:
         if flow.metadata.get("cdp_offline_failed"):
@@ -300,7 +361,9 @@ class CDPBridge:
             return
 
         body = flow.response.raw_content or b""
-        await self.sleep_for(self.network_conditions.delay_for_download(len(body)))
+        policy = self.resolve_policy(flow.request.pretty_url)
+        if policy is not None:
+            await policy.wait_for_download(len(body))
 
         decoded_body = flow.response.content or body
         if len(decoded_body) < BODY_LIMIT:
@@ -355,11 +418,6 @@ class CDPBridge:
             "type": "Fetch",
             "errorText": str(flow.error) if flow.error else "net::ERR_FAILED",
         })
-
-    @staticmethod
-    async def sleep_for(delay: float) -> None:
-        if delay > 0:
-            await asyncio.sleep(delay)
 
     @staticmethod
     def disable_request_cache(flow: http.HTTPFlow) -> None:
