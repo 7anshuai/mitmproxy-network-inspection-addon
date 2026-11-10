@@ -14,6 +14,7 @@ import json
 import time
 import uuid
 from typing import Any
+from urllib.parse import urljoin
 
 from aiohttp import web, WSMsgType
 from mitmproxy import ctx, http
@@ -24,6 +25,8 @@ CDP_HOST = "127.0.0.1"
 CDP_PORT = 9229
 BODY_LIMIT = 5_000_000
 DATA_CHUNK_SIZE = 64 * 1024
+REDIRECT_WINDOW_SECONDS = 30
+REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 CACHE_BYPASS_HEADERS = (
     "if-match",
     "if-modified-since",
@@ -106,6 +109,34 @@ class ThrottlePolicy:
         await self.upload.acquire(byte_count)
 
 
+class PendingRedirect:
+    """A 3xx response awaiting its redirected follow-up request."""
+
+    def __init__(
+        self,
+        request_id: str,
+        redirect_url: str,
+        status: int,
+        status_text: str,
+        headers: dict[str, str],
+        mime_type: str,
+        body_len: int,
+        timing: dict[str, float],
+        response_params: dict[str, Any],
+        expires_at: float,
+    ) -> None:
+        self.request_id = request_id
+        self.redirect_url = redirect_url
+        self.status = status
+        self.status_text = status_text
+        self.headers = headers
+        self.mime_type = mime_type
+        self.body_len = body_len
+        self.timing = timing
+        self.response_params = response_params
+        self.expires_at = expires_at
+
+
 class CDPBridge:
     def __init__(self) -> None:
         self.target_id = str(uuid.uuid4())
@@ -119,6 +150,7 @@ class CDPBridge:
         self.url_rules: list[tuple[URLPattern | None, NetworkConditions]] = []
         self._policies: dict[tuple[float, float, float], ThrottlePolicy] = {}
         self._conns_seen: set[int] = set()
+        self._pending_redirects: dict[str, PendingRedirect] = {}
         self.network_rule_seq = 0
 
         self.app = web.Application()
@@ -301,40 +333,89 @@ class CDPBridge:
         return f"req-{self.request_seq}"
 
     async def request(self, flow: http.HTTPFlow) -> None:
-        request_id = self.next_request_id()
-        flow.metadata["cdp_request_id"] = request_id
-        request_time = time.monotonic()
-        flow.metadata["cdp_request_time"] = request_time
+        self.prune_expired_redirects()
 
         if self.cache_disabled:
             self.disable_request_cache(flow)
 
         body = flow.request.raw_content or b""
-        self.emit("Network.requestWillBeSent", {
-            "requestId": request_id,
-            "loaderId": "mitmproxy-loader",
-            "documentURL": flow.request.pretty_url,
-            "request": {
-                "url": flow.request.pretty_url,
-                "method": flow.request.method,
+        redirect = self._pending_redirects.pop(self.strip_fragment(flow.request.pretty_url), None)
+        if redirect is not None:
+            request_id = redirect.request_id
+            request_time = time.monotonic()
+            flow.metadata["cdp_request_id"] = request_id
+            flow.metadata["cdp_request_time"] = request_time
+            self.emit("Network.requestWillBeSent", {
+                "requestId": request_id,
+                "loaderId": "mitmproxy-loader",
+                "documentURL": flow.request.pretty_url,
+                "request": {
+                    "url": flow.request.pretty_url,
+                    "method": flow.request.method,
+                    "headers": dict(flow.request.headers),
+                    "postData": flow.request.get_text(strict=False) if body and len(body) < 50_000 else None,
+                    "hasPostData": bool(body),
+                },
+                "timestamp": request_time,
+                "wallTime": time.time(),
+                "initiator": {"type": "redirect"},
+                "type": self.resource_type(flow.request.headers, None),
+                "frameId": "mitmproxy-frame",
+                "redirectResponse": {
+                    "url": redirect.redirect_url,
+                    "status": redirect.status,
+                    "statusText": redirect.status_text,
+                    "headers": redirect.headers,
+                    "mimeType": redirect.mime_type,
+                    "connectionReused": False,
+                    "connectionId": 0,
+                    "encodedDataLength": redirect.body_len,
+                    "fromDiskCache": False,
+                    "fromServiceWorker": False,
+                    "securityState": "secure" if flow.request.scheme == "https" else "neutral",
+                    "timing": redirect.timing,
+                },
+                "redirectHasExtraInfo": True,
+            })
+            self.emit("Network.requestWillBeSentExtraInfo", {
+                "requestId": request_id,
+                "associatedCookies": [],
                 "headers": dict(flow.request.headers),
-                "postData": flow.request.get_text(strict=False) if body and len(body) < 50_000 else None,
-                "hasPostData": bool(body),
-            },
-            "timestamp": time.monotonic(),
-            "wallTime": time.time(),
-            "initiator": {"type": "other"},
-            "type": self.resource_type(flow.request.headers, None),
-            "frameId": "mitmproxy-frame",
-        })
-        self.emit("Network.requestWillBeSentExtraInfo", {
-            "requestId": request_id,
-            "associatedCookies": [],
-            "headers": dict(flow.request.headers),
-            "connectTiming": {
-                "requestTime": request_time,
-            },
-        })
+                "redirectHeaders": redirect.headers,
+                "connectTiming": {
+                    "requestTime": request_time,
+                },
+            })
+        else:
+            request_id = self.next_request_id()
+            flow.metadata["cdp_request_id"] = request_id
+            request_time = time.monotonic()
+            flow.metadata["cdp_request_time"] = request_time
+            self.emit("Network.requestWillBeSent", {
+                "requestId": request_id,
+                "loaderId": "mitmproxy-loader",
+                "documentURL": flow.request.pretty_url,
+                "request": {
+                    "url": flow.request.pretty_url,
+                    "method": flow.request.method,
+                    "headers": dict(flow.request.headers),
+                    "postData": flow.request.get_text(strict=False) if body and len(body) < 50_000 else None,
+                    "hasPostData": bool(body),
+                },
+                "timestamp": time.monotonic(),
+                "wallTime": time.time(),
+                "initiator": {"type": "other"},
+                "type": self.resource_type(flow.request.headers, None),
+                "frameId": "mitmproxy-frame",
+            })
+            self.emit("Network.requestWillBeSentExtraInfo", {
+                "requestId": request_id,
+                "associatedCookies": [],
+                "headers": dict(flow.request.headers),
+                "connectTiming": {
+                    "requestTime": request_time,
+                },
+            })
 
         if self.offline:
             flow.metadata["cdp_offline_failed"] = True
@@ -376,6 +457,25 @@ class CDPBridge:
             self.response_bodies[request_id] = decoded_body
 
         content_type = flow.response.headers.get("content-type", "")
+        timing = {
+            "requestTime": request_time,
+            "proxyStart": 0,
+            "proxyEnd": 0,
+            "dnsStart": connect_start,
+            "dnsEnd": connect_start,
+            "connectStart": connect_start,
+            "connectEnd": connect_end,
+            "sslStart": ssl_start,
+            "sslEnd": ssl_end,
+            "workerStart": -1,
+            "workerReady": -1,
+            "sendStart": send_end,
+            "sendEnd": send_end,
+            "pushStart": 0,
+            "pushEnd": 0,
+            "receiveHeadersStart": receive_headers_start,
+            "receiveHeadersEnd": receive_headers_start,
+        }
         self.emit("Network.responseReceivedExtraInfo", {
             "requestId": request_id,
             "blockedCookies": [],
@@ -383,6 +483,17 @@ class CDPBridge:
             "resourceIPAddressSpace": "Unknown",
             "statusCode": flow.response.status_code,
         })
+
+        if self.register_redirect(
+            flow,
+            request_id,
+            content_type,
+            timing,
+            receive_headers_start,
+            len(body),
+        ):
+            return
+
         self.emit("Network.responseReceived", {
             "requestId": request_id,
             "loaderId": "mitmproxy-loader",
@@ -404,25 +515,7 @@ class CDPBridge:
                 "encodedDataLength": len(body),
                 "protocol": flow.request.http_version,
                 "securityState": "secure" if flow.request.scheme == "https" else "neutral",
-                "timing": {
-                    "requestTime": request_time,
-                    "proxyStart": 0,
-                    "proxyEnd": 0,
-                    "dnsStart": connect_start,
-                    "dnsEnd": connect_start,
-                    "connectStart": connect_start,
-                    "connectEnd": connect_end,
-                    "sslStart": ssl_start,
-                    "sslEnd": ssl_end,
-                    "workerStart": -1,
-                    "workerReady": -1,
-                    "sendStart": send_end,
-                    "sendEnd": send_end,
-                    "pushStart": 0,
-                    "pushEnd": 0,
-                    "receiveHeadersStart": receive_headers_start,
-                    "receiveHeadersEnd": receive_headers_start,
-                },
+                "timing": timing,
             },
             "frameId": "mitmproxy-frame",
         })
@@ -434,6 +527,80 @@ class CDPBridge:
             "timestamp": time.monotonic(),
             "encodedDataLength": len(body),
         })
+
+    def register_redirect(
+        self,
+        flow: http.HTTPFlow,
+        request_id: str,
+        content_type: str,
+        timing: dict[str, float],
+        response_timestamp: float,
+        body_len: int,
+    ) -> bool:
+        status = flow.response.status_code
+        if status not in REDIRECT_STATUSES:
+            return False
+        location = flow.response.headers.get("location")
+        if not location:
+            return False
+        mime_type = content_type.split(";")[0] or "application/octet-stream"
+        resolved = urljoin(flow.request.pretty_url, location.strip())
+        self._pending_redirects[self.strip_fragment(resolved)] = PendingRedirect(
+            request_id=request_id,
+            redirect_url=flow.request.pretty_url,
+            status=status,
+            status_text=flow.response.reason,
+            headers=dict(flow.response.headers),
+            mime_type=mime_type,
+            body_len=body_len,
+            timing=timing,
+            response_params={
+                "requestId": request_id,
+                "loaderId": "mitmproxy-loader",
+                "timestamp": response_timestamp,
+                "type": self.resource_type(flow.request.headers, content_type),
+                "hasExtraInfo": True,
+                "response": {
+                    "url": flow.request.pretty_url,
+                    "status": status,
+                    "statusText": flow.response.reason,
+                    "headers": dict(flow.response.headers),
+                    "mimeType": mime_type,
+                    "connectionReused": False,
+                    "connectionId": 0,
+                    "remoteIPAddress": flow.server_conn.ip_address[0] if flow.server_conn.ip_address else "",
+                    "remotePort": flow.server_conn.ip_address[1] if flow.server_conn.ip_address else 0,
+                    "fromDiskCache": False,
+                    "fromServiceWorker": False,
+                    "encodedDataLength": body_len,
+                    "protocol": flow.request.http_version,
+                    "securityState": "secure" if flow.request.scheme == "https" else "neutral",
+                    "timing": timing,
+                },
+                "frameId": "mitmproxy-frame",
+            },
+            expires_at=time.monotonic() + REDIRECT_WINDOW_SECONDS,
+        )
+        return True
+
+    def prune_expired_redirects(self) -> None:
+        if not self._pending_redirects:
+            return
+        now = time.monotonic()
+        for key, pending in list(self._pending_redirects.items()):
+            if pending.expires_at > now:
+                continue
+            del self._pending_redirects[key]
+            self.emit("Network.responseReceived", pending.response_params)
+            self.emit("Network.loadingFinished", {
+                "requestId": pending.request_id,
+                "timestamp": pending.response_params["timestamp"],
+                "encodedDataLength": pending.body_len,
+            })
+
+    @staticmethod
+    def strip_fragment(url: str) -> str:
+        return url.split("#", 1)[0]
 
     def connection_timing(
         self,

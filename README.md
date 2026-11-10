@@ -44,11 +44,11 @@ Configure your browser, phone, or app to use mitmproxy as its HTTP proxy. For HT
 - [x] `Network.getResponseBody` — cached response bodies up to 5 MB (base64).
 - [x] Events — `Network.requestWillBeSent`, `Network.requestWillBeSentExtraInfo`, `Network.responseReceived`, `Network.responseReceivedExtraInfo`, `Network.loadingFinished`, `Network.loadingFailed`, plus resource-type and HTTPS security-state classification.
 - [x] Waterfall fidelity — `Network.dataReceived` chunk events and `response.timing`; the Content Download segment and Request Timing panel render the throttled delivery schedule, and connect/SSL phases are reported for newly established upstream connections (DNS is not observable through mitmproxy).
+- [x] Redirect chains (301/302/303/307/308) — 3xx hops rendered as `requestWillBeSent` with `redirectResponse`/`redirectHeaders`, chained via resolved `Location` within a 30s window.
 - [x] Minimal `Page.getResourceTree` stub so the target attaches in DevTools.
 
 ### Planned
 
-- [ ] Redirect chains (301/302/307) modeled into `redirectResponse` and follow-up events. *(Phase 1)*
 - [ ] `Network.setBlockedURLs` — block requests by URL pattern. *(Phase 2)*
 - [ ] Request interception — `Network.setRequestInterception` with `continueInterceptedRequest`/`fulfillInterceptedRequest`/`failRequest` (modify headers/bodies, mock responses). *(Phase 2)*
 - [ ] `Network.setExtraHTTPHeaders` and user-agent overrides. *(Phase 2)*
