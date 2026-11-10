@@ -23,6 +23,7 @@ from urlpattern import URLPattern
 CDP_HOST = "127.0.0.1"
 CDP_PORT = 9229
 BODY_LIMIT = 5_000_000
+DATA_CHUNK_SIZE = 64 * 1024
 CACHE_BYPASS_HEADERS = (
     "if-match",
     "if-modified-since",
@@ -104,9 +105,6 @@ class ThrottlePolicy:
             await asyncio.sleep(self.latency_ms / 1000)
         await self.upload.acquire(byte_count)
 
-    async def wait_for_download(self, byte_count: int) -> None:
-        await self.download.acquire(byte_count)
-
 
 class CDPBridge:
     def __init__(self) -> None:
@@ -120,6 +118,7 @@ class CDPBridge:
         self.default_conditions: NetworkConditions | None = None
         self.url_rules: list[tuple[URLPattern | None, NetworkConditions]] = []
         self._policies: dict[tuple[float, float, float], ThrottlePolicy] = {}
+        self._conns_seen: set[int] = set()
         self.network_rule_seq = 0
 
         self.app = web.Application()
@@ -304,6 +303,8 @@ class CDPBridge:
     async def request(self, flow: http.HTTPFlow) -> None:
         request_id = self.next_request_id()
         flow.metadata["cdp_request_id"] = request_id
+        request_time = time.monotonic()
+        flow.metadata["cdp_request_time"] = request_time
 
         if self.cache_disabled:
             self.disable_request_cache(flow)
@@ -331,7 +332,7 @@ class CDPBridge:
             "associatedCookies": [],
             "headers": dict(flow.request.headers),
             "connectTiming": {
-                "requestTime": time.monotonic(),
+                "requestTime": request_time,
             },
         })
 
@@ -351,6 +352,7 @@ class CDPBridge:
         policy = self.resolve_policy(flow.request.pretty_url)
         if policy is not None:
             await policy.wait_for_request(len(body))
+        flow.metadata["cdp_send_end"] = time.monotonic()
 
     async def response(self, flow: http.HTTPFlow) -> None:
         if flow.metadata.get("cdp_offline_failed"):
@@ -362,8 +364,12 @@ class CDPBridge:
 
         body = flow.response.raw_content or b""
         policy = self.resolve_policy(flow.request.pretty_url)
-        if policy is not None:
-            await policy.wait_for_download(len(body))
+        request_time = flow.metadata.get("cdp_request_time") or time.monotonic()
+        send_end = flow.metadata.get("cdp_send_end") or time.monotonic()
+        receive_headers_start = time.monotonic()
+        conn_reused, connect_start, connect_end, ssl_start, ssl_end = (
+            self.connection_timing(flow.server_conn, request_time)
+        )
 
         decoded_body = flow.response.content or body
         if len(decoded_body) < BODY_LIMIT:
@@ -380,7 +386,7 @@ class CDPBridge:
         self.emit("Network.responseReceived", {
             "requestId": request_id,
             "loaderId": "mitmproxy-loader",
-            "timestamp": time.monotonic(),
+            "timestamp": receive_headers_start,
             "type": self.resource_type(flow.request.headers, content_type),
             "hasExtraInfo": True,
             "response": {
@@ -389,7 +395,7 @@ class CDPBridge:
                 "statusText": flow.response.reason,
                 "headers": dict(flow.response.headers),
                 "mimeType": content_type.split(";")[0] or "application/octet-stream",
-                "connectionReused": False,
+                "connectionReused": conn_reused,
                 "connectionId": 0,
                 "remoteIPAddress": flow.server_conn.ip_address[0] if flow.server_conn.ip_address else "",
                 "remotePort": flow.server_conn.ip_address[1] if flow.server_conn.ip_address else 0,
@@ -398,15 +404,85 @@ class CDPBridge:
                 "encodedDataLength": len(body),
                 "protocol": flow.request.http_version,
                 "securityState": "secure" if flow.request.scheme == "https" else "neutral",
+                "timing": {
+                    "requestTime": request_time,
+                    "proxyStart": 0,
+                    "proxyEnd": 0,
+                    "dnsStart": connect_start,
+                    "dnsEnd": connect_start,
+                    "connectStart": connect_start,
+                    "connectEnd": connect_end,
+                    "sslStart": ssl_start,
+                    "sslEnd": ssl_end,
+                    "workerStart": -1,
+                    "workerReady": -1,
+                    "sendStart": send_end,
+                    "sendEnd": send_end,
+                    "pushStart": 0,
+                    "pushEnd": 0,
+                    "receiveHeadersStart": receive_headers_start,
+                    "receiveHeadersEnd": receive_headers_start,
+                },
             },
             "frameId": "mitmproxy-frame",
         })
+
+        await self.emit_data_received(request_id, len(body), policy)
 
         self.emit("Network.loadingFinished", {
             "requestId": request_id,
             "timestamp": time.monotonic(),
             "encodedDataLength": len(body),
         })
+
+    def connection_timing(
+        self,
+        server_conn: Any,
+        request_time: float,
+    ) -> tuple[bool, float, float, float, float]:
+        """Return (reused, connect_start, connect_end, ssl_start, ssl_end) in monotonic seconds.
+
+        Only the first flow that establishes an upstream connection reports its
+        connect/SSL phases; subsequent flows reusing the connection report 0 and
+        ``reused=True``. DNS resolution is not recorded by mitmproxy, so the DNS
+        segment is rendered as a zero-width span at the connect start.
+        """
+        connect_start = connect_end = ssl_start = ssl_end = 0.0
+        if server_conn is None:
+            return True, connect_start, connect_end, ssl_start, ssl_end
+
+        conn_id = id(server_conn)
+        if conn_id in self._conns_seen:
+            return True, connect_start, connect_end, ssl_start, ssl_end
+        self._conns_seen.add(conn_id)
+
+        wall_offset = time.time() - time.monotonic()
+
+        def to_monotonic(wall_ts: float | None) -> float:
+            if not wall_ts:
+                return 0.0
+            return max(wall_ts - wall_offset, request_time)
+
+        connect_start = to_monotonic(server_conn.timestamp_start)
+        connect_end = to_monotonic(server_conn.timestamp_tcp_setup)
+        if server_conn.timestamp_tls_setup:
+            ssl_start = connect_end if connect_end else connect_start
+            ssl_end = to_monotonic(server_conn.timestamp_tls_setup)
+        return False, connect_start, connect_end, ssl_start, ssl_end
+
+    async def emit_data_received(self, request_id: str, byte_count: int, policy: ThrottlePolicy | None) -> None:
+        remaining = byte_count
+        while remaining > 0:
+            chunk = min(DATA_CHUNK_SIZE, remaining)
+            if policy is not None:
+                await policy.download.acquire(chunk)
+            remaining -= chunk
+            self.emit("Network.dataReceived", {
+                "requestId": request_id,
+                "timestamp": time.monotonic(),
+                "dataLength": chunk,
+                "encodedDataLength": chunk,
+            })
 
     def error(self, flow: http.HTTPFlow) -> None:
         request_id = flow.metadata.get("cdp_request_id")

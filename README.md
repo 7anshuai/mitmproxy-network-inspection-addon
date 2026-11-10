@@ -33,6 +33,31 @@ Configure...
 
 Configure your browser, phone, or app to use mitmproxy as its HTTP proxy. For HTTPS traffic, install mitmproxy's CA certificate on the client device.
 
+## Features
+
+### Implemented
+
+- [x] CDP discovery endpoint (`/json/version`, `/json/list`) plus a WebSocket target that attaches in `chrome://inspect`.
+- [x] `Network.setCacheDisabled` — strip cache-bypass headers from proxied requests.
+- [x] `Network.emulateNetworkConditions` — latency, upload/download throughput, offline emulation. Shared token buckets per conditions set (concurrent flows share aggregate bandwidth); latency applied once per request, matching Chrome.
+- [x] `Network.emulateNetworkConditionsByRule` — URL-pattern rules, first match wins, identical conditions share one bucket.
+- [x] `Network.getResponseBody` — cached response bodies up to 5 MB (base64).
+- [x] Events — `Network.requestWillBeSent`, `Network.requestWillBeSentExtraInfo`, `Network.responseReceived`, `Network.responseReceivedExtraInfo`, `Network.loadingFinished`, `Network.loadingFailed`, plus resource-type and HTTPS security-state classification.
+- [x] Waterfall fidelity — `Network.dataReceived` chunk events and `response.timing`; the Content Download segment and Request Timing panel render the throttled delivery schedule, and connect/SSL phases are reported for newly established upstream connections (DNS is not observable through mitmproxy).
+- [x] Minimal `Page.getResourceTree` stub so the target attaches in DevTools.
+
+### Planned
+
+- [ ] Redirect chains (301/302/307) modeled into `redirectResponse` and follow-up events. *(Phase 1)*
+- [ ] `Network.setBlockedURLs` — block requests by URL pattern. *(Phase 2)*
+- [ ] Request interception — `Network.setRequestInterception` with `continueInterceptedRequest`/`fulfillInterceptedRequest`/`failRequest` (modify headers/bodies, mock responses). *(Phase 2)*
+- [ ] `Network.setExtraHTTPHeaders` and user-agent overrides. *(Phase 2)*
+- [ ] Protocol details — `Network.canEmulateNetworkConditions`, `Network.enable`/`disable`, `Network.getRequestPostData`, `Network.searchInResponseBody`, `Network.getCertificate`. *(Phase 3)*
+- [ ] WebSocket frame events — `Network.webSocketCreated`/`webSocketOpened`/`webSocketFrameSent`/`webSocketFrameReceived`/`webSocketClosed`. *(Phase 3)*
+- [ ] Cookie and cache metadata — real `associatedCookies`, `Network.requestServedFromCache`, cookie inspection. *(Phase 3)*
+
+Only the Network domain is implemented; other domains are stubs.
+
 ## Notes
 
 - This creates a separate DevTools target for mitmproxy traffic. It does not inject requests into an existing page's Network panel.
